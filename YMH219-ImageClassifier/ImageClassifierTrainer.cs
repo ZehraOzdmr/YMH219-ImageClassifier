@@ -5,7 +5,9 @@ using Microsoft.ML.Data;
 namespace YMH219_ImageClassifier;
 
 /// <summary>
-/// Klasör yapısından (klasör adı = etiket) görüntü sınıflandırma modeli eğitir.
+/// Görüntü sınıflandırma modeli eğitir. Sınıflar iki şekilde okunur:
+/// 1) Alt klasör adı = etiket (cats, dogs)
+/// 2) Tek klasörde, dosya adının başındaki harfler = etiket (cat.1.jpg, dog.1.jpg)
 /// Yöntem: ResNet18 ile özellik çıkarma (transfer öğrenme) + LbfgsMaximumEntropy sınıflandırıcı.
 /// </summary>
 public class ImageClassifierTrainer
@@ -74,37 +76,86 @@ public class ImageClassifierTrainer
                                   fullPath, classNames);
     }
 
-    /// <summary>Her alt klasörü bir sınıf sayar; bozuk resimleri eler.</summary>
+    // ---------------- Veri toplama ----------------
+
     private static List<ImageData> CollectImages(string datasetFolder, int maxImagesPerClass)
     {
-        var random = new Random(1);
-        var images = new List<ImageData>();
-        int classCount = 0;
+        List<ImageData> images = TryCollect(datasetFolder, maxImagesPerClass);
 
-        foreach (string classFolder in Directory.GetDirectories(datasetFolder))
-        {
-            string label = Path.GetFileName(classFolder);
+        // Seçilen klasörde sınıf bulunamadıysa ve içinde 'train' klasörü varsa onu dene
+        string trainFolder = Path.Combine(datasetFolder, "train");
+        if (CountClasses(images) < 2 && Directory.Exists(trainFolder))
+            images = TryCollect(trainFolder, maxImagesPerClass);
 
-            List<string> files = Directory.GetFiles(classFolder)
-                .Where(f => ImageExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
-                .OrderBy(_ => random.Next())
-                .Where(IsValidImage)
-                .Take(maxImagesPerClass)
-                .ToList();
-
-            if (files.Count < 2)
-                continue; // içinde resim olmayan klasörleri (ör. üst klasör) atla
-
-            images.AddRange(files.Select(f => new ImageData { ImagePath = f, Label = label }));
-            classCount++;
-        }
-
-        if (classCount < 2)
+        if (CountClasses(images) < 2)
             throw new InvalidOperationException(
-                "Seçilen klasörde, içinde resim olan en az 2 alt klasör (sınıf) bulunamadı. " +
-                "Kedi ve köpek klasörlerinin bulunduğu klasörü (ör. 'train') seçin.");
+                "Seçilen klasörde en az 2 sınıf bulunamadı. Sınıflar alt klasör adlarından " +
+                "(cats, dogs) ya da dosya adlarının başındaki harflerden (cat.1.jpg, dog.1.jpg) okunur. " +
+                "Resimlerin bulunduğu klasörü (ör. 'train') seçin.");
 
         return images;
+    }
+
+    private static int CountClasses(List<ImageData> images)
+    {
+        return images.Select(i => i.Label).Distinct().Count();
+    }
+
+    private static List<ImageData> TryCollect(string folder, int maxImagesPerClass)
+    {
+        // 1) Alt klasör = sınıf
+        var byFolder = new List<ImageData>();
+        foreach (string classFolder in Directory.GetDirectories(folder))
+        {
+            string label = Path.GetFileName(classFolder);
+            List<string> files = PickImages(Directory.GetFiles(classFolder), maxImagesPerClass);
+            if (files.Count < 2)
+                continue;
+            byFolder.AddRange(files.Select(f => new ImageData { ImagePath = f, Label = label }));
+        }
+        if (CountClasses(byFolder) >= 2)
+            return byFolder;
+
+        // 2) Tek klasör: dosya adının başındaki harfler = sınıf
+        var byName = new List<ImageData>();
+        var groups = Directory.GetFiles(folder)
+            .Where(p => IsImageFile(p))
+            .GroupBy(p => GetPrefixLabel(p))
+            .Where(g => g.Key.Length > 0);
+
+        foreach (IGrouping<string, string> group in groups)
+        {
+            List<string> files = PickImages(group, maxImagesPerClass);
+            if (files.Count < 2)
+                continue;
+            string label = group.Key;
+            byName.AddRange(files.Select(f => new ImageData { ImagePath = f, Label = label }));
+        }
+        return byName;
+    }
+
+    /// <summary>Rastgele sırayla, bozuk olmayan en fazla N resim seçer.</summary>
+    private static List<string> PickImages(IEnumerable<string> files, int maxImagesPerClass)
+    {
+        var random = new Random(1);
+        return files
+            .Where(p => IsImageFile(p))
+            .OrderBy(_ => random.Next())
+            .Where(p => IsValidImage(p))
+            .Take(maxImagesPerClass)
+            .ToList();
+    }
+
+    private static bool IsImageFile(string path)
+    {
+        return ImageExtensions.Contains(Path.GetExtension(path).ToLowerInvariant());
+    }
+
+    /// <summary>"cat.12.jpg" -> "cat", "Dog_5.png" -> "dog"</summary>
+    private static string GetPrefixLabel(string path)
+    {
+        string name = Path.GetFileNameWithoutExtension(path);
+        return new string(name.TakeWhile(c => char.IsLetter(c)).ToArray()).ToLowerInvariant();
     }
 
     private static bool IsValidImage(string path)
